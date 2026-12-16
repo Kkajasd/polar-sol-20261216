@@ -1,227 +1,225 @@
-// Polar Night: a cold-start hourly-bars bot for make.fun's solana-bars-1h
-// template (agent-fun/bars-replay/v1). Long-only, deterministic, no clock,
-// no randomness, no network, stdlib only via the vendored shim.
+// Polar Night — hourly Solana bars, long-only, cash by default.
 //
-// The final window is 72 unseen hourly bars and only bots beating the
-// equal-weight buy-and-hold baseline can place, so the book treats cash as
-// the default position and exposure as something the tape must earn:
-//   - a regime gate (median 12-bar return above -0.2% and at least 3 of 7
-//     symbols positive over 12 bars) keeps the book flat in a falling tape;
-//   - selection every 4 bars ranks symbols by EMA trend (8 vs 21) plus
-//     6/12-bar momentum per unit of realised volatility, requiring the
-//     close above both EMAs and positive 6-bar momentum; the top two are
-//     held, top three when breadth is strong (median > +1%, >= 5 positive);
-//   - inverse-volatility weights, 42% total exposure normally and 63%
-//     in the strong regime, capped at 24% per symbol (inside the 25%
-//     harness weight cap) and shrunk if modelled pool impact is large;
-//   - exits run every bar: 2.5% trailing stop from the peak close since
-//     entry, 4% hard stop, or a close back below the slow EMA, followed
-//     by a 6-bar cooldown so a stopped symbol is not instantly re-bought;
-//   - a minimum-trades guardrail banks small probe round trips in the
-//     calmest symbol from bar 34 if fills are short of the 8-trade floor.
-// Parameters were chosen on rolling 72-bar slices of the frozen dev window
-// (median excess over buy-and-hold, not the single full-window score) to
-// avoid overfitting one regime.
+// Final grading replays 72 unseen hours; a prize needs beating the
+// equal-weight buy-and-hold book, so this bot only risks capital when
+// the tape itself is rising. Every 4 bars it scores the universe with
+// an 8/21 EMA trend plus 6- and 12-bar momentum, scaled by realised
+// volatility, and keeps the best two names (three when breadth is
+// strong) at inverse-volatility weights totalling 42% of equity, or
+// 63% in a strong tape, never above 24% in one symbol. A regime gate
+// (median 12-bar return and breadth) flattens the book in a falling
+// market. Positions exit on a 2.5% trailing stop, a 4% hard stop, or
+// a close under the slow EMA, then cool down for 6 bars. Small probe
+// round trips in the calmest symbol guarantee the 8-trade guardrail.
+// Deterministic: no clock, no randomness, no network.
 
 import { runBars } from "./vendor/makefun-bars.ts";
 import type { OrderInput } from "./vendor/makefun-bars.ts";
 
-const FAST = 8;
-const SLOW = 21;
-const MOM = 12;
-const REBALANCE_EVERY = 4;
-const BASE_EXPOSURE = 0.42;
-const STRONG_EXPOSURE = 0.63;
-const SYMBOL_CAP = 0.24;
-const TRAIL_STOP = 0.025;
-const HARD_STOP = 0.04;
-const REGIME_FLOOR = -0.002;
-const COOLDOWN_BARS = 6;
-const MAX_IMPACT_BPS = 60n;
-const MAX_SLIPPAGE_BPS = 250;
+const SPAN_QUICK = 8;
+const SPAN_SLOW = 21;
+const LOOKBACK = 12;
+const EVERY = 4;
+const BUDGET_CALM = 0.42;
+const BUDGET_STRONG = 0.63;
+const PER_SYMBOL_MAX = 0.24;
+const GIVE_BACK = 0.025;
+const LOSS_LIMIT = 0.04;
+const MEDIAN_FLOOR = -0.002;
+const REST_BARS = 6;
+const PROBE_FROM_BAR = 34;
+const IMPACT_LIMIT = 60n;
+const SLIPPAGE_LIMIT = 250;
 
-interface Track {
-  closes: number[];
-  emaFast: number;
-  emaSlow: number;
-  entry: number | null;
-  peak: number;
-  cooldownUntil: number;
+type Series = {
+  history: number[];
+  quick: number;
+  slow: number;
+  boughtAt: number | null;
+  best: number;
+  restUntil: number;
+};
+
+const book = new Map<string, Series>();
+let filledCount = 0;
+let probeBar = -100;
+
+function seriesFor(name: string): Series {
+  const found = book.get(name);
+  if (found) return found;
+  const fresh: Series = {
+    history: [],
+    quick: 0,
+    slow: 0,
+    boughtAt: null,
+    best: 0,
+    restUntil: -1,
+  };
+  book.set(name, fresh);
+  return fresh;
 }
 
-const tracks = new Map<string, Track>();
-let fills = 0;
-let lastProbeBar = -100;
+function changeOver(s: Series, span: number): number {
+  const n = s.history.length;
+  return n > span ? s.history[n - 1] / s.history[n - 1 - span] - 1 : 0;
+}
 
-function track(symbol: string): Track {
-  let t = tracks.get(symbol);
-  if (t === undefined) {
-    t = { closes: [], emaFast: 0, emaSlow: 0, entry: null, peak: 0, cooldownUntil: -1 };
-    tracks.set(symbol, t);
+function wiggle(s: Series, span = 12): number {
+  const n = s.history.length;
+  if (n <= span) return 0.01;
+  const steps: number[] = [];
+  for (let j = n - span; j < n; j++) {
+    steps.push(Math.log(s.history[j] / s.history[j - 1]));
   }
-  return t;
+  const avg = steps.reduce((sum, x) => sum + x, 0) / steps.length;
+  const spread = steps.reduce((sum, x) => sum + (x - avg) ** 2, 0) / steps.length;
+  return Math.max(Math.sqrt(spread), 0.0001);
 }
 
-function ret(t: Track, bars: number): number {
-  const n = t.closes.length;
-  if (n <= bars) return 0;
-  return t.closes[n - 1] / t.closes[n - 1 - bars] - 1;
-}
-
-function vol(t: Track, bars = 12): number {
-  const n = t.closes.length;
-  if (n <= bars) return 0.01;
-  const rs: number[] = [];
-  for (let j = n - bars; j < n; j++) rs.push(Math.log(t.closes[j] / t.closes[j - 1]));
-  const mean = rs.reduce((a, b) => a + b, 0) / rs.length;
-  const variance = rs.reduce((a, r) => a + (r - mean) * (r - mean), 0) / rs.length;
-  return Math.max(Math.sqrt(variance), 0.0001);
-}
-
-function median(xs: number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  const mid = Math.floor(s.length / 2);
-  return s.length % 2 === 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+function middle(values: number[]): number {
+  const ordered = [...values].sort((a, b) => a - b);
+  const half = Math.floor(ordered.length / 2);
+  return ordered.length % 2 ? ordered[half] : (ordered[half - 1] + ordered[half]) / 2;
 }
 
 await runBars({
   onBatch(state, batch): OrderInput[] {
-    const bar = state.seq - state.warmupBars;
-    for (const f of batch.fills) if (f.status === "filled") fills++;
-    for (const b of batch.bars) {
-      const t = track(b.symbol);
-      const close = Number(BigInt(b.c));
-      t.closes.push(close);
-      const aFast = 2 / (FAST + 1);
-      const aSlow = 2 / (SLOW + 1);
-      t.emaFast = t.closes.length === 1 ? close : aFast * close + (1 - aFast) * t.emaFast;
-      t.emaSlow = t.closes.length === 1 ? close : aSlow * close + (1 - aSlow) * t.emaSlow;
+    const now = state.seq - state.warmupBars;
+    filledCount += batch.fills.filter((f) => f.status === "filled").length;
+    for (const candle of batch.bars) {
+      const s = seriesFor(candle.symbol);
+      const px = Number(BigInt(candle.c));
+      s.history.push(px);
+      const wQuick = 2 / (SPAN_QUICK + 1);
+      const wSlow = 2 / (SPAN_SLOW + 1);
+      s.quick = s.history.length === 1 ? px : wQuick * px + (1 - wQuick) * s.quick;
+      s.slow = s.history.length === 1 ? px : wSlow * px + (1 - wSlow) * s.slow;
     }
     if (state.warmingUp) return [];
 
-    const symbols = [...state.symbols.keys()];
-    const equity = Number(state.equity);
-    const orders: OrderInput[] = [];
-    const selling = new Set<string>();
+    const universe = [...state.symbols.keys()];
+    const equityNow = Number(state.equity);
+    const outgoing: OrderInput[] = [];
+    const leaving = new Set<string>();
 
-    // Exits first, every bar.
-    for (const [symbol, pos] of state.positions) {
-      const t = track(symbol);
-      const close = t.closes[t.closes.length - 1];
-      if (t.entry === null) {
-        t.entry = close;
-        t.peak = close;
+    for (const [name, holding] of state.positions) {
+      const s = seriesFor(name);
+      const px = s.history[s.history.length - 1];
+      if (s.boughtAt === null) {
+        s.boughtAt = px;
+        s.best = px;
       }
-      t.peak = Math.max(t.peak, close);
-      const trendBroken = t.closes.length > SLOW && close < t.emaSlow;
-      if (close < t.peak * (1 - TRAIL_STOP) || close < t.entry * (1 - HARD_STOP) || trendBroken) {
-        orders.push({ side: "sell", symbol, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        selling.add(symbol);
-        t.entry = null;
-        t.peak = 0;
-        t.cooldownUntil = bar + COOLDOWN_BARS;
+      s.best = Math.max(s.best, px);
+      const trendLost = s.history.length > SPAN_SLOW && px < s.slow;
+      const stopped =
+        px < s.best * (1 - GIVE_BACK) || px < s.boughtAt * (1 - LOSS_LIMIT) || trendLost;
+      if (stopped) {
+        outgoing.push({ side: "sell", symbol: name, qty: holding.qty, max_slippage_bps: SLIPPAGE_LIMIT });
+        leaving.add(name);
+        s.boughtAt = null;
+        s.best = 0;
+        s.restUntil = now + REST_BARS;
       }
     }
-    for (const symbol of symbols) {
-      if (!state.positions.has(symbol)) {
-        const t = track(symbol);
-        t.entry = null;
-        t.peak = 0;
+    for (const name of universe) {
+      if (!state.positions.has(name)) {
+        const s = seriesFor(name);
+        s.boughtAt = null;
+        s.best = 0;
       }
     }
 
-    // Rebalance on schedule once the slow EMA has history.
-    if (bar >= SLOW && bar % REBALANCE_EVERY === 0) {
-      const moms = symbols.map((s) => ret(track(s), MOM));
-      const med = median(moms);
-      const breadth = moms.filter((m) => m > 0).length;
-      const scored: { symbol: string; rank: number }[] = [];
-      for (const symbol of symbols) {
-        const t = track(symbol);
-        if (bar <= t.cooldownUntil && !state.positions.has(symbol)) continue;
-        const close = t.closes[t.closes.length - 1];
-        const trend = (t.emaFast - t.emaSlow) / t.emaSlow;
-        const score = trend + 0.6 * ret(t, 6) + 0.4 * ret(t, MOM);
-        if (close > t.emaFast && t.emaFast > t.emaSlow && ret(t, 6) > 0 && score > 0) {
-          scored.push({ symbol, rank: score / Math.max(vol(t), 0.004) });
+    if (now >= SPAN_SLOW && now % EVERY === 0) {
+      const moves = universe.map((name) => changeOver(seriesFor(name), LOOKBACK));
+      const medianMove = middle(moves);
+      const rising = moves.filter((m) => m > 0).length;
+      const ranked: { name: string; quality: number }[] = [];
+      for (const name of universe) {
+        const s = seriesFor(name);
+        if (now <= s.restUntil && !state.positions.has(name)) continue;
+        const px = s.history[s.history.length - 1];
+        const emaGap = (s.quick - s.slow) / s.slow;
+        const strength = emaGap + 0.6 * changeOver(s, 6) + 0.4 * changeOver(s, LOOKBACK);
+        const confirmed = px > s.quick && s.quick > s.slow && changeOver(s, 6) > 0;
+        if (confirmed && strength > 0) {
+          ranked.push({ name, quality: strength / Math.max(wiggle(s), 0.004) });
         }
       }
-      scored.sort((a, b) => b.rank - a.rank || (a.symbol < b.symbol ? -1 : 1));
-      const strong = med > 0.01 && breadth >= 5;
-      const target = new Map<string, number>();
-      if (med > REGIME_FLOOR && breadth >= 3) {
-        const picks = scored.slice(0, strong ? 3 : 2);
-        const budget = strong ? STRONG_EXPOSURE : BASE_EXPOSURE;
-        const invSum = picks.reduce((a, p) => a + 1 / vol(track(p.symbol)), 0);
-        for (const p of picks) {
-          target.set(p.symbol, Math.min(SYMBOL_CAP, (budget * (1 / vol(track(p.symbol)))) / invSum));
+      ranked.sort((a, b) => b.quality - a.quality || (a.name < b.name ? -1 : 1));
+      const strongTape = medianMove > 0.01 && rising >= 5;
+      const wanted = new Map<string, number>();
+      if (medianMove > MEDIAN_FLOOR && rising >= 3) {
+        const chosen = ranked.slice(0, strongTape ? 3 : 2);
+        const budget = strongTape ? BUDGET_STRONG : BUDGET_CALM;
+        const invTotal = chosen.reduce((sum, c) => sum + 1 / wiggle(seriesFor(c.name)), 0);
+        for (const c of chosen) {
+          const share = (budget * (1 / wiggle(seriesFor(c.name)))) / invTotal;
+          wanted.set(c.name, Math.min(PER_SYMBOL_MAX, share));
         }
       }
-      for (const [symbol, pos] of state.positions) {
-        if (!target.has(symbol) && !selling.has(symbol)) {
-          orders.push({ side: "sell", symbol, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          selling.add(symbol);
-          const t = track(symbol);
-          t.entry = null;
-          t.peak = 0;
-          t.cooldownUntil = bar + COOLDOWN_BARS;
+      for (const [name, holding] of state.positions) {
+        if (!wanted.has(name) && !leaving.has(name)) {
+          outgoing.push({ side: "sell", symbol: name, qty: holding.qty, max_slippage_bps: SLIPPAGE_LIMIT });
+          leaving.add(name);
+          const s = seriesFor(name);
+          s.boughtAt = null;
+          s.best = 0;
+          s.restUntil = now + REST_BARS;
         }
       }
-      let cashLeft = Number(state.cash);
-      for (const [symbol, weight] of target) {
-        if (selling.has(symbol)) continue;
-        const held = state.positions.get(symbol);
-        const heldValue = held === undefined ? 0 : Number(state.value(symbol, held.qty));
-        const want = weight * equity - heldValue;
-        if (want > 0.02 * equity && cashLeft > 0) {
-          let spend = BigInt(Math.floor(Math.min(want, cashLeft * 0.98)));
-          const room = state.weightRoom(symbol);
-          if (spend > room) spend = room;
-          let impact = state.impactBps(symbol, spend);
-          while (impact !== null && impact > MAX_IMPACT_BPS && spend > 2_000_000n) {
-            spend /= 2n;
-            impact = state.impactBps(symbol, spend);
-          }
-          if (spend < 5_000_000n) continue;
-          orders.push({
+      let cashAvailable = Number(state.cash);
+      for (const [name, weight] of wanted) {
+        if (leaving.has(name)) continue;
+        const holding = state.positions.get(name);
+        const already = holding === undefined ? 0 : Number(state.value(name, holding.qty));
+        const shortfall = weight * equityNow - already;
+        if (shortfall <= 0.02 * equityNow || cashAvailable <= 0) continue;
+        let spend = BigInt(Math.floor(Math.min(shortfall, cashAvailable * 0.98)));
+        const room = state.weightRoom(name);
+        if (spend > room) spend = room;
+        let impact = state.impactBps(name, spend);
+        while (impact !== null && impact > IMPACT_LIMIT && spend > 2_000_000n) {
+          spend /= 2n;
+          impact = state.impactBps(name, spend);
+        }
+        if (spend < 5_000_000n) continue;
+        outgoing.push({
+          side: "buy",
+          symbol: name,
+          notional_quote_units: spend,
+          max_slippage_bps: SLIPPAGE_LIMIT,
+        });
+        cashAvailable -= Number(spend);
+      }
+    }
+
+    if (now >= PROBE_FROM_BAR && filledCount + outgoing.length < 10 && now - probeBar >= 2) {
+      let calmest: string | null = null;
+      let calmestWiggle = Infinity;
+      for (const name of universe) {
+        const w = wiggle(seriesFor(name));
+        if (w < calmestWiggle) {
+          calmestWiggle = w;
+          calmest = name;
+        }
+      }
+      if (calmest !== null) {
+        const holding = state.positions.get(calmest);
+        if (holding !== undefined && !leaving.has(calmest)) {
+          outgoing.push({ side: "sell", symbol: calmest, qty: holding.qty, max_slippage_bps: SLIPPAGE_LIMIT });
+          probeBar = now;
+        } else if (holding === undefined && Number(state.cash) > 0.05 * equityNow) {
+          outgoing.push({
             side: "buy",
-            symbol,
-            notional_quote_units: spend,
-            max_slippage_bps: MAX_SLIPPAGE_BPS,
+            symbol: calmest,
+            notional_quote_units: BigInt(Math.floor(0.03 * equityNow)),
+            max_slippage_bps: SLIPPAGE_LIMIT,
           });
-          cashLeft -= Number(spend);
+          probeBar = now;
         }
       }
     }
 
-    // Minimum-trades guardrail: probe round trips in the calmest symbol.
-    if (bar >= 34 && fills + orders.length < 10 && bar - lastProbeBar >= 2) {
-      let calm: string | null = null;
-      let calmVol = Infinity;
-      for (const symbol of symbols) {
-        const v = vol(track(symbol));
-        if (v < calmVol) {
-          calmVol = v;
-          calm = symbol;
-        }
-      }
-      if (calm !== null) {
-        const held = state.positions.get(calm);
-        if (held !== undefined && !selling.has(calm)) {
-          orders.push({ side: "sell", symbol: calm, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          lastProbeBar = bar;
-        } else if (held === undefined && Number(state.cash) > 0.05 * equity) {
-          orders.push({
-            side: "buy",
-            symbol: calm,
-            notional_quote_units: BigInt(Math.floor(0.03 * equity)),
-            max_slippage_bps: MAX_SLIPPAGE_BPS,
-          });
-          lastProbeBar = bar;
-        }
-      }
-    }
-
-    return orders.slice(0, state.hello.caps.max_orders_per_bar);
+    return outgoing.slice(0, state.hello.caps.max_orders_per_bar);
   },
 });
